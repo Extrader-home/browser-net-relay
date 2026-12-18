@@ -32,7 +32,10 @@ mkdir -p "$LOG_DIR"
 #    --test-type 只用于让 Chrome 不再显示那条黄色警告条，同样仅作用于这个调试实例
 if ! cdp_up; then
   echo "[ai-relay] 启动专用 Chrome 调试实例 (CDP :${CDP_PORT})..."
+  # --headless=new：只做网络栈，不弹窗口/标签页；仍保留独立 profile 与 CDP
+  # --test-type 只用于让 Chrome 不再显示那条黄色警告条，同样仅作用于这个调试实例
   open -na "Google Chrome" --args \
+    --headless=new \
     --remote-debugging-port="$CDP_PORT" \
     --user-data-dir="$PROFILE_DIR" \
     --disable-web-security \
@@ -85,9 +88,59 @@ export GIT_SSL_CAINFO="$CA_CRT"
 export NPM_CONFIG_CAFILE="$CA_CRT"
 export AWS_CA_BUNDLE="$CA_CRT"
 export DENO_CERT="$CA_CRT"
+export CODEX_CA_CERTIFICATE="$CA_CRT"
+
+# Homebrew 启动时会清空环境变量（只保留白名单里的 proxy/HOMEBREW_* 等），上面的 CA 变量会被丢掉，
+# 导致 brew 下载 bottle 时用系统 CA 校验本地代理签发的证书而失败。通过 HOMEBREW_CURLRC 让 brew 自己的
+# curl 带上本地 CA；仅当用户没有自定义 curlrc 时设置，避免覆盖个人配置。
+if [[ -z "${HOMEBREW_CURLRC:-}" && ! -f "$HOME/.curlrc" ]]; then
+  export HOMEBREW_CURLRC="$LOG_DIR/curlrc"
+  printf 'cacert = "%s"\n' "$CA_CRT" > "$HOMEBREW_CURLRC"
+fi
 
 # 旧方案（只代理 AI API、把 BASE_URL 指向 127.0.0.1:8787/8788）的变量去掉，避免绕开通用代理
 unset OPENAI_BASE_URL OPENAI_API_BASE ANTHROPIC_BASE_URL
+
+# 4. codex 的 app-server daemon 是常驻进程：如果它在本 shell 之前启动，就不会继承上面的代理/CA 环境，
+#    导致 codex TUI 的请求直连失败。检测到 daemon 环境里没有中继代理时重启它，让它继承当前环境。
+if command -v codex >/dev/null 2>&1; then
+  DAEMON_PID=""
+  if [[ -f "$HOME/.codex/app-server-daemon/daemon.pid" ]]; then
+    DAEMON_PID=$(python3 -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get("pid",""))
+except Exception: pass' "$HOME/.codex/app-server-daemon/daemon.pid" 2>/dev/null)
+  fi
+  daemon_needs_proxy() {
+    local p="$1" envs
+    envs=$(ps eww -p "$p" 2>/dev/null) || return 1
+    [[ "$envs" == *"HTTPS_PROXY=${HTTP_PROXY}"* ]] || return 0
+    [[ "$envs" == *"SSL_CERT_FILE=${CA_CRT}"* ]] || return 0
+    [[ "$envs" == *"CODEX_CA_CERTIFICATE=${CA_CRT}"* ]] || return 0
+    return 1
+  }
+  if [[ -n "$DAEMON_PID" ]] && ps -p "$DAEMON_PID" >/dev/null 2>&1; then
+    if daemon_needs_proxy "$DAEMON_PID"; then
+      echo "[ai-relay] codex app-server daemon 未继承中继代理/CA，正在重启 ..."
+      codex app-server daemon restart >/dev/null 2>&1 || true
+      sleep 1
+      NEW_PID=$(python3 -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get("pid",""))
+except Exception: pass' "$HOME/.codex/app-server-daemon/daemon.pid" 2>/dev/null)
+      if [[ -n "$NEW_PID" ]] && ps -p "$NEW_PID" >/dev/null 2>&1; then
+        if daemon_needs_proxy "$NEW_PID"; then
+          echo "[ai-relay] 警告：新 codex daemon (pid $NEW_PID) 仍未继承代理环境" >&2
+        else
+          echo "[ai-relay] codex daemon 已重启 (pid $NEW_PID)，代理环境已生效"
+        fi
+      else
+        echo "[ai-relay] 警告：codex daemon 重启失败（codex 仍可用，但可能直连失败）" >&2
+      fi
+    fi
+  elif command -v codex >/dev/null 2>&1; then
+    # daemon 未运行：如果之后 codex 从当前 shell 首次拉起，会自动继承环境，无需处理
+    :
+  fi
+fi
 
 if [[ "${1:-}" == "--no-shell" ]]; then
   exit 0
