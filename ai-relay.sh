@@ -1,154 +1,148 @@
 #!/bin/zsh
-# ai-relay.sh — 让「这个终端里启动的程序的 HTTP(S) 请求」全部借道 Chrome 发出。
-# 终端本身、本机文件、本机工具链都不变；变的是网络出口进程。
-#
-# 用法:
-#   ./ai-relay.sh           启动/复用浏览器中继，进入已配好代理与证书的本机 shell
-#   ./ai-relay.sh --no-shell  只启动中继，不进入新 shell
-#   ./ai-relay.sh --stop    停掉中继和专用 Chrome
-
-set -u
+# 只给新启动的命令或 shell 配置代理。实例隔离不依赖目标站点或客户端名称。
+set -eu
 DIR="${0:A:h}"
-LOG_DIR="$HOME/.ai-relay"
-PROFILE_DIR="$HOME/.chrome-ai-relay-univ"
-CDP_PORT="${CDP_PORT:-9223}"
-PROXY_PORT="${PROXY_PORT:-8899}"
-CDP_URL="http://127.0.0.1:${CDP_PORT}"
-CA_CRT="$LOG_DIR/ca/ca.crt"
+RELAY_HOME="${RELAY_HOME:-$HOME/.ai-relay}"
+RELAY_HOME="${RELAY_HOME:A}"
+mode=dedicated
+action=start
+use_shell=1
+browser_ws=""
+proxy_port="${PROXY_PORT:-}"
 
-port_up() { nc -z 127.0.0.1 "$1" >/dev/null 2>&1; }
-cdp_up()  { curl -sf -m 2 "$CDP_URL/json/version" >/dev/null 2>&1; }
+relay_usage() {
+  cat <<'HELP'
+ai-relay.sh [--browser [调试端口]] [--port 代理端口] [--no-shell | --status | --stop | -- 命令 参数...]
+  默认使用独立无头浏览器，代理端口 8899。--browser 使用已授权的浏览器，代理端口默认 8898。
+  已有浏览器的调试端口可用参数提供，也可在显式选择 --browser 时通过 CDP_WS 提供完整地址。
+  --no-shell 仅启动代理。--status 查看实例。--stop 只停止选中的代理，保留浏览器。
+  RELAY_DIRECT_HOSTS 指定直连主机，用逗号分隔，支持 * 通配，例如 'api.example.com,*.internal.example.com'。
+HELP
+}
 
-if [[ "${1:-}" == "--stop" ]]; then
-  pkill -f "$DIR/browser-http-proxy.js" 2>/dev/null
-  pkill -f "user-data-dir=$PROFILE_DIR" 2>/dev/null
-  echo "[ai-relay] 已停止中继与专用 Chrome"
-  exit 0
+while (( $# )); do
+  case "$1" in
+    --browser)
+      mode=browser
+      browser_ws="${CDP_WS:-}"
+      if [[ "${2:-}" == <-> ]]; then
+        browser_ws="ws://127.0.0.1:${2}/devtools/browser"
+        shift
+      fi ;;
+    --port)
+      [[ "${2:-}" == <-> ]] || { echo '缺少代理端口' >&2; exit 2; }
+      proxy_port="$2"
+      shift ;;
+    --no-shell) use_shell=0 ;;
+    --stop|--status) action="${1#--}" ;;
+    --)
+      shift
+      (( $# )) || { echo '缺少要执行的命令' >&2; exit 2; }
+      break ;;
+    --help|-h) relay_usage; exit 0 ;;
+    *) relay_usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+# 本机可分别指定两个默认端口。配置只包含十进制数字，不作为 shell 脚本执行。
+port_file="$RELAY_HOME/$mode.port"
+if [[ -z "$proxy_port" && -f "$port_file" ]]; then
+  proxy_port=$(<"$port_file")
+  [[ "$proxy_port" == <-> ]] || { echo "[ai-relay] 无效的端口配置 $port_file" >&2; exit 2; }
+fi
+if [[ "$mode" == browser ]]; then
+  proxy_port="${proxy_port:-8898}"
+else
+  proxy_port="${proxy_port:-8899}"
+fi
+cdp_port="${CDP_PORT:-9223}"
+profile_dir="$HOME/.chrome-ai-relay-univ"
+if [[ "$cdp_port" != 9223 ]]; then profile_dir="$profile_dir-$cdp_port"; fi
+cdp_url="http://127.0.0.1:$cdp_port"
+log_file="$RELAY_HOME/proxy-$proxy_port.log"
+ca_crt="$RELAY_HOME/ca/ca.crt"
+
+# 代理自己的本地控制连接不能继承调用方的代理设置。
+relay_env=(env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy
+  NODE_USE_ENV_PROXY=0 "RELAY_HOME=$RELAY_HOME" "RELAY_MODE=$mode" "PROXY_PORT=$proxy_port"
+  "CDP_PORT=$cdp_port" "CDP_URL=$cdp_url" "CDP_WS=$browser_ws")
+relay_control() { "${relay_env[@]}" node "$DIR/relay-instance.js" "$1"; }
+relay_cdp_ready() {
+  curl -q --noproxy '*' -fsS --max-time 2 "$cdp_url/json/version" 2>/dev/null | grep -q '"webSocketDebuggerUrl"'
+}
+
+if [[ "$action" != start ]]; then
+  relay_control "$action"
+  exit $?
 fi
 
-mkdir -p "$LOG_DIR"
-
-# 1. 专用 Chrome：独立 profile，开 CDP 和 --disable-web-security（仅这个调试实例生效）
-#    --test-type 只用于让 Chrome 不再显示那条黄色警告条，同样仅作用于这个调试实例
-if ! cdp_up; then
-  echo "[ai-relay] 启动专用 Chrome 调试实例 (CDP :${CDP_PORT})..."
-  # --headless=new：只做网络栈，不弹窗口/标签页；仍保留独立 profile 与 CDP
-  # --test-type 只用于让 Chrome 不再显示那条黄色警告条，同样仅作用于这个调试实例
-  open -na "Google Chrome" --args \
-    --headless=new \
-    --remote-debugging-port="$CDP_PORT" \
-    --user-data-dir="$PROFILE_DIR" \
-    --disable-web-security \
-    --test-type \
-    --no-first-run --no-default-browser-check about:blank
-  for i in {1..80}; do cdp_up && break; sleep 0.25; done
-  if ! cdp_up; then
-    echo "[ai-relay] Chrome 调试端口 ${CDP_PORT} 未就绪（被策略禁用或端口占用）" >&2
+if relay_control check; then
+  if [[ "$mode" == dedicated ]] && ! relay_cdp_ready; then
+    # 专用浏览器已退出（被关闭或崩溃）时旧代理会一直返回 502，停掉它并重启浏览器与代理。
+    echo "[ai-relay] 专用浏览器未响应，重启 $mode 代理与浏览器" >&2
+    relay_control stop >/dev/null 2>&1 || true
+    for i in {1..50}; do relay_control check 2>/dev/null || break; sleep 0.1; done
+    if relay_control check 2>/dev/null; then
+      echo "[ai-relay] 旧代理未能停止，请检查 $log_file" >&2
+      exit 1
+    fi
+    rc=3
+  else
+    echo "[ai-relay] 复用 $mode 代理，端口 $proxy_port" >&2
+    rc=0
+  fi
+else
+  rc=$?
+fi
+if (( rc == 3 )); then
+  if [[ "$mode" == dedicated ]] && ! relay_cdp_ready; then
+    if nc -z 127.0.0.1 "$cdp_port" 2>/dev/null; then
+      echo "[ai-relay] 调试端口已被占用，未切换浏览器" >&2
+      exit 1
+    fi
+    open -na "Google Chrome" --args --headless=new --remote-debugging-port="$cdp_port" \
+      --user-data-dir="$profile_dir" --no-first-run --no-default-browser-check about:blank
+    for i in {1..80}; do relay_cdp_ready && break; sleep 0.25; done
+    relay_cdp_ready || { echo '[ai-relay] 专用浏览器未就绪' >&2; exit 1; }
+  elif [[ "$mode" == browser ]]; then
+    # 只检查监听状态，避免连接两次导致额外授权提示。
+    "${relay_env[@]}" node "$DIR/relay-instance.js" browser-ready
+  fi
+  child_pid=$(relay_control launch)
+  ready=0
+  for i in {1..100}; do
+    if relay_control check 2>/dev/null; then ready=1; break; fi
+    kill -0 "$child_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if (( ! ready )); then
+    echo "[ai-relay] 代理未就绪，检查 $log_file" >&2
     exit 1
   fi
+  echo "[ai-relay] $mode 代理已就绪，端口 $proxy_port" >&2
+elif (( rc != 0 )); then
+  exit "$rc"
 fi
+(( use_shell )) || exit 0
+direct_hosts="${RELAY_DIRECT_HOSTS:-}"
+if [[ -n "${direct_hosts//[,[:space:]]/}" ]]; then ca_crt="$RELAY_HOME/ca/client-bundle.crt"; fi
+[[ -r "$ca_crt" ]] || { echo '[ai-relay] 未找到代理 CA' >&2; exit 1; }
 
-# 2. 本地 HTTP(S) 正向代理（MITM 后经浏览器标签页 fetch 转发）
-if ! port_up "$PROXY_PORT"; then
-  echo "[ai-relay] 启动浏览器正向代理 127.0.0.1:${PROXY_PORT} ..."
-  CDP_URL="$CDP_URL" PROXY_PORT="$PROXY_PORT" nohup node "$DIR/browser-http-proxy.js" >"$LOG_DIR/proxy.log" 2>&1 &
-  disown
-fi
-for i in {1..120}; do
-  if port_up "$PROXY_PORT" && [[ -f "$CA_CRT" ]]; then break; fi
-  sleep 0.25
-done
-if ! port_up "$PROXY_PORT"; then
-  echo "[ai-relay] 代理启动失败，日志：" >&2
-  tail -n 30 "$LOG_DIR/proxy.log" >&2 2>/dev/null
-  exit 1
-fi
-echo "[ai-relay] 就绪：终端 HTTP(S) 流量 → http://127.0.0.1:${PROXY_PORT} → Chrome"
-
-# 3. 让本 shell 启动的所有程序都走这个代理（大小写都设，兼容不同 CLI）
-export HTTP_PROXY="http://127.0.0.1:${PROXY_PORT}"
-export HTTPS_PROXY="$HTTP_PROXY"
-export ALL_PROXY="$HTTP_PROXY"
-export http_proxy="$HTTP_PROXY"
-export https_proxy="$HTTP_PROXY"
-export all_proxy="$HTTP_PROXY"
+# 不把父级实例的选择传递给下次调用。现有应用、系统代理和全局信任设置保持原样。
+unset PROXY_PORT CDP_WS CDP_URL CDP_PORT RELAY_MODE
+export HTTP_PROXY="http://127.0.0.1:$proxy_port"
+export HTTPS_PROXY="$HTTP_PROXY" ALL_PROXY="$HTTP_PROXY"
+export http_proxy="$HTTP_PROXY" https_proxy="$HTTP_PROXY" all_proxy="$HTTP_PROXY"
 export NO_PROXY="localhost,127.0.0.1,::1${NO_PROXY:+,$NO_PROXY}"
-export no_proxy="$NO_PROXY"
-
-# Node 内置 fetch/undici 只有开了这个才认代理环境变量
-export NODE_USE_ENV_PROXY=1
-
-# 信任本地 CA：代理会为每个域名即时签发证书；只影响这个 shell 启动的程序
-export SSL_CERT_FILE="$CA_CRT"
-export NODE_EXTRA_CA_CERTS="$CA_CRT"
-export CURL_CA_BUNDLE="$CA_CRT"
-export REQUESTS_CA_BUNDLE="$CA_CRT"
-export PIP_CERT="$CA_CRT"
-export GIT_SSL_CAINFO="$CA_CRT"
-export NPM_CONFIG_CAFILE="$CA_CRT"
-export AWS_CA_BUNDLE="$CA_CRT"
-export DENO_CERT="$CA_CRT"
-export CODEX_CA_CERTIFICATE="$CA_CRT"
-
-# Homebrew 启动时会清空环境变量（只保留白名单里的 proxy/HOMEBREW_* 等），上面的 CA 变量会被丢掉，
-# 导致 brew 下载 bottle 时用系统 CA 校验本地代理签发的证书而失败。通过 HOMEBREW_CURLRC 让 brew 自己的
-# curl 带上本地 CA；仅当用户没有自定义 curlrc 时设置，避免覆盖个人配置。
+export no_proxy="$NO_PROXY" NODE_USE_ENV_PROXY=1
+export SSL_CERT_FILE="$ca_crt" NODE_EXTRA_CA_CERTS="$ca_crt" CURL_CA_BUNDLE="$ca_crt"
+export REQUESTS_CA_BUNDLE="$ca_crt" PIP_CERT="$ca_crt" GIT_SSL_CAINFO="$ca_crt"
+export NPM_CONFIG_CAFILE="$ca_crt" AWS_CA_BUNDLE="$ca_crt" DENO_CERT="$ca_crt" CODEX_CA_CERTIFICATE="$ca_crt"
 if [[ -z "${HOMEBREW_CURLRC:-}" && ! -f "$HOME/.curlrc" ]]; then
-  export HOMEBREW_CURLRC="$LOG_DIR/curlrc"
-  printf 'cacert = "%s"\n' "$CA_CRT" > "$HOMEBREW_CURLRC"
+  export HOMEBREW_CURLRC="$RELAY_HOME/curlrc"
+  printf 'cacert = "%s"\n' "$ca_crt" > "$HOMEBREW_CURLRC"
 fi
 
-# 旧方案（只代理 AI API、把 BASE_URL 指向 127.0.0.1:8787/8788）的变量去掉，避免绕开通用代理
-unset OPENAI_BASE_URL OPENAI_API_BASE ANTHROPIC_BASE_URL
-
-# 4. codex 的 app-server daemon 是常驻进程：如果它在本 shell 之前启动，就不会继承上面的代理/CA 环境，
-#    导致 codex TUI 的请求直连失败。检测到 daemon 环境里没有中继代理时重启它，让它继承当前环境。
-if command -v codex >/dev/null 2>&1; then
-  DAEMON_PID=""
-  if [[ -f "$HOME/.codex/app-server-daemon/daemon.pid" ]]; then
-    DAEMON_PID=$(python3 -c 'import json,sys
-try: print(json.load(open(sys.argv[1])).get("pid",""))
-except Exception: pass' "$HOME/.codex/app-server-daemon/daemon.pid" 2>/dev/null)
-  fi
-  daemon_needs_proxy() {
-    local p="$1" envs
-    envs=$(ps eww -p "$p" 2>/dev/null) || return 1
-    [[ "$envs" == *"HTTPS_PROXY=${HTTP_PROXY}"* ]] || return 0
-    [[ "$envs" == *"SSL_CERT_FILE=${CA_CRT}"* ]] || return 0
-    [[ "$envs" == *"CODEX_CA_CERTIFICATE=${CA_CRT}"* ]] || return 0
-    return 1
-  }
-  if [[ -n "$DAEMON_PID" ]] && ps -p "$DAEMON_PID" >/dev/null 2>&1; then
-    if daemon_needs_proxy "$DAEMON_PID"; then
-      echo "[ai-relay] codex app-server daemon 未继承中继代理/CA，正在重启 ..."
-      codex app-server daemon restart >/dev/null 2>&1 || true
-      sleep 1
-      NEW_PID=$(python3 -c 'import json,sys
-try: print(json.load(open(sys.argv[1])).get("pid",""))
-except Exception: pass' "$HOME/.codex/app-server-daemon/daemon.pid" 2>/dev/null)
-      if [[ -n "$NEW_PID" ]] && ps -p "$NEW_PID" >/dev/null 2>&1; then
-        if daemon_needs_proxy "$NEW_PID"; then
-          echo "[ai-relay] 警告：新 codex daemon (pid $NEW_PID) 仍未继承代理环境" >&2
-        else
-          echo "[ai-relay] codex daemon 已重启 (pid $NEW_PID)，代理环境已生效"
-        fi
-      else
-        echo "[ai-relay] 警告：codex daemon 重启失败（codex 仍可用，但可能直连失败）" >&2
-      fi
-    fi
-  elif command -v codex >/dev/null 2>&1; then
-    # daemon 未运行：如果之后 codex 从当前 shell 首次拉起，会自动继承环境，无需处理
-    :
-  fi
-fi
-
-if [[ "${1:-}" == "--no-shell" ]]; then
-  exit 0
-fi
-
-cat <<'EOF'
-[ai-relay] 已进入中继 shell：本机环境不变，HTTP(S) 请求统一由 Chrome 进程发出。
-  试试:  curl -sS https://api.openai.com/v1/models -H "Authorization: Bearer sk-test"
-  退出这一层: exit   （中继会留在后台复用；彻底停止运行 ai-relay.sh --stop）
-EOF
+if (( $# )); then exec "$@"; fi
 exec "${SHELL:-/bin/zsh}" -i
